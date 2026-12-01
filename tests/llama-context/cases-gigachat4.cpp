@@ -116,6 +116,22 @@ struct case_nextn : ctx_test {
             }
         }
 
+        if (llama_set_embeddings_nextn_dev(ctx.get(), true)) {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "target device decode failed");
+            CTX_REQUIRE(!llama_get_embeddings_nextn(ctx.get()), "device decode exposed a host buffer");
+            CTX_REQUIRE(!llama_get_embeddings_nextn_ith(ctx.get(), n_tokens - 1), "device decode exposed a host row");
+            std::vector<float> rows(hidden.size());
+            CTX_REQUIRE(llama_get_embeddings_nextn_rows(ctx.get(), 0, n_tokens, rows.data()), "missing device rows");
+            CTX_REQUIRE(compare_logits(hidden.data(), rows.data(), rows.size()).nmse() < NMSE_THRESHOLD, "device and host rows differ");
+
+            llama_set_embeddings_nextn_dev(ctx.get(), false);
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "target host decode failed");
+            const float * h = llama_get_embeddings_nextn(ctx.get());
+            CTX_REQUIRE(h && compare_logits(hidden.data(), h, hidden.size()).nmse() < NMSE_THRESHOLD, "host extraction did not resume");
+        }
+
         // the state the MTP head reads, which the MTP block also passes on to the next draft step
         std::vector<float> head_input;
         cparams.cb_eval_user_data = &head_input;

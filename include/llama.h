@@ -1189,12 +1189,16 @@ extern "C" {
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
     // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
+    // After a device decode, llama_get_embeddings_nextn() and llama_get_embeddings_nextn_ith() return NULL.
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
 
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+
+    // Copy a row within the h_nextn device buffer. Returns false if a device copy is unavailable.
+    LLAMA_API bool llama_copy_embeddings_nextn_row(struct llama_context * ctx, int64_t src_row, int64_t dst_row);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.

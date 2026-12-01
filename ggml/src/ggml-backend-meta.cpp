@@ -1236,7 +1236,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 }
 
 static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
-    return ggml_is_view(tensor) && ggml_backend_buffer_is_host(tensor->view_src->buffer);
+    return ggml_is_view(tensor) && !ggml_backend_buffer_is_meta(tensor->view_src->buffer) &&
+        ggml_backend_buffer_is_host(tensor->view_src->buffer);
 }
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync) {
@@ -1318,6 +1319,21 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 // The offset can be internal to the data split, in those cases the view offset should not be scaled.
                 // If however, the offset is larger than the data split then it needs to be scaled proportionally.
                 bool split_internal_offset = t_ij->view_offs <= tensor->view_src->nb[split_dim_view_src];
+                if (split_dim > split_dim_view_src && split_dim_view_src < GGML_MAX_DIMS - 1) {
+                    const size_t stride = tensor->nb[split_dim];
+                    const size_t source_row_bytes = tensor->view_src->nb[split_dim_view_src + 1];
+                    const bool keeps_all_groups = stride > 0 && source_row_bytes > 0 && source_row_bytes % stride == 0 &&
+                        tensor->ne[split_dim] == int64_t(source_row_bytes / stride);
+                    if (keeps_all_groups) {
+                        const size_t row = tensor->view_offs / source_row_bytes;
+                        const size_t offset_in_row = tensor->view_offs % source_row_bytes;
+                        if (offset_in_row < stride) {
+                            // Each device has a shorter token row, but the rotary slice starts at the same offset within a head.
+                            t_ij->view_offs = row * t_ij->view_src->nb[split_dim_view_src + 1] + offset_in_row;
+                            split_internal_offset = true;
+                        }
+                    }
+                }
                 for (int i = 0; i < GGML_MAX_DIMS; i++) {
                     const size_t dim_size = tensor->ne[i] * tensor->nb[i];
                     if (tensor->view_offs <= dim_size && dim_size < tensor->nb[split_dim]) {
@@ -2055,6 +2071,40 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     }
 }
 
+bool ggml_backend_meta_tensor_copy_row(ggml_backend_t backend, ggml_tensor * tensor, int64_t src_row, int64_t dst_row) {
+    if (!backend || !tensor || !ggml_backend_buffer_is_meta(tensor->buffer) ||
+            tensor->view_src || !ggml_is_contiguous(tensor) ||
+            tensor->ne[2] != 1 || tensor->ne[3] != 1 ||
+            src_row < 0 || dst_row < 0 || src_row >= tensor->ne[1] || dst_row >= tensor->ne[1] ||
+            ggml_backend_meta_get_split_state(tensor, true).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
+            ggml_backend_get_device(backend) != ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer))) {
+        return false;
+    }
+
+    if (src_row == dst_row) {
+        return true;
+    }
+
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    for (size_t rank = 0; rank < n_backends; ++rank) {
+        ggml_tensor * replica = ggml_backend_meta_buffer_simple_tensor(tensor, rank);
+        ggml_tensor src = *replica;
+        src.ne[1] = 1;
+        src.nb[2] = src.nb[3] = src.nb[1];
+        ggml_tensor dst = src;
+        src.data = static_cast<char *>(replica->data) + src_row * replica->nb[1];
+        dst.data = static_cast<char *>(replica->data) + dst_row * replica->nb[1];
+
+        ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, rank));
+        if (ggml_backend_buffer_is_host(replica->buffer)) {
+            memcpy(dst.data, src.data, ggml_nbytes(&src));
+        } else if (!ggml_backend_buffer_copy_tensor(&src, &dst)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
@@ -2239,7 +2289,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         }
                     }
 
-                    if (next->view_src != nullptr && next->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(next->view_src->buffer)) {
+                    if (ggml_backend_meta_is_host_view(next) && next->view_src->op == GGML_OP_NONE) {
                         continue;
                     }
                     if (ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
@@ -2278,7 +2328,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             int i_start = 0;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
-                if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer)) {
+                if (ggml_backend_meta_is_host_view(node) && node->view_src->op == GGML_OP_NONE) {
                     continue;
                 }
                 const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(node, /*assume_sync =*/ false);

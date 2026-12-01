@@ -608,6 +608,52 @@ static bool test_mock() {
         test_mock_grouping();
 }
 
+static bool test_meta_head_view(ggml_backend_dev_t cpu) {
+    ggml_backend_dev_t devices[] = {cpu, cpu};
+    auto split_heads = [](const ggml_tensor *, void *) -> ggml_backend_meta_split_state {
+        // Four heads with eight channels each. The first rank takes one head, the second takes three.
+        return {GGML_BACKEND_SPLIT_AXIS_0, {8, 24}, {1}, 1};
+    };
+    auto device = ggml_backend_meta_device(devices, 2, split_heads, nullptr);
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, nullptr));
+    ggml_context_ptr ctx(ggml_init({4 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true}));
+    ggml_tensor * source = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 32, 3);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buffer) {
+        return false;
+    }
+
+    float input[3][4][8];
+    for (int token = 0; token < 3; ++token) {
+        for (int head = 0; head < 4; ++head) {
+            for (int channel = 0; channel < 8; ++channel) {
+                input[token][head][channel] = 32 * token + 8 * head + channel;
+            }
+        }
+    }
+    ggml_backend_tensor_set(source, input, 0, sizeof(input));
+
+    // Read channels 4 and 5 of every head, beginning at the second token.
+    ggml_tensor * view = ggml_view_3d(ctx.get(), source, 2, 4, 2, sizeof(input[0][0]), sizeof(input[0]), sizeof(input[0]) + 4*sizeof(float));
+    ggml_tensor * result = ggml_cont(ctx.get(), view);
+    ggml_cgraph * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, result);
+    ggml_gallocr_ptr alloc(ggml_gallocr_new(ggml_backend_dev_buffer_type(device)));
+    if (!ggml_gallocr_alloc_graph(alloc.get(), graph) || ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    float output[2][4][2];
+    ggml_backend_tensor_get(result, output, 0, sizeof(output));
+    for (int token = 0; token < 2; ++token) {
+        for (int head = 0; head < 4; ++head) {
+            if (memcmp(output[token][head], &input[token + 1][head][4], sizeof(output[token][head])) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -634,5 +680,10 @@ int main() {
     const bool mock_ok = test_buft(mock_buft()) && test_mock();
     printf("MOCK %s\n", mock_ok ? "PASSED" : "FAILED");
 
-    return n_ok == n_devs && mock_ok ? 0 : 1;
+    auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const bool meta_ok = !cpu || test_meta_head_view(cpu);
+    if (cpu) {
+        printf("META head view %s\n", meta_ok ? "PASSED" : "FAILED");
+    }
+    return n_ok == n_devs && mock_ok && meta_ok ? 0 : 1;
 }

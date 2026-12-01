@@ -425,6 +425,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
+    const bool is_gigachat4 = ud->model->arch == LLM_ARCH_GIGACHAT4;
 
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
@@ -476,6 +477,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     static const std::regex pattern_output_weight("output\\.weight");
     static const std::regex pattern_output_bias  ("output\\.bias");
+    static const std::regex pattern_nextn_head_weight("blk\\.\\d*\\.nextn\\.shared_head_head\\.weight");
 
     struct tensor_config {
         ggml_backend_meta_split_axis axis;
@@ -553,11 +555,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
             }
         }
-        if (is_glm5_next) {
-            // split the KDA and MLA heads, the MLA latent cache and the indexer stay mirrored
+        if (is_glm5_next || is_gigachat4) {
+            // MLA splits query heads, but all devices read the same latent cache.
             if (std::regex_match(tensor_name, pattern_kv_cache)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
+        }
+        if (is_gigachat4) {
+            if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_attn_kv_b_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2, "attn_output.weight");
+            }
+        }
+        if (is_glm5_next) {
             if (std::regex_match(tensor_name, pattern_attn_q_b_weight) || std::regex_match(tensor_name, pattern_kda_gate_b) ||
                     std::regex_match(tensor_name, pattern_ssm_beta)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
@@ -570,7 +582,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
             }
         }
-        if (is_dsv4 || is_glm5_next) {
+        if (is_dsv4 || is_glm5_next || is_gigachat4) {
             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                     std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
@@ -666,6 +678,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // output
+        if (is_gigachat4 && std::regex_match(tensor_name, pattern_nextn_head_weight)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+        }
         if (std::regex_match(tensor_name, pattern_output_weight)) {
             if (is_dsv4) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -684,6 +699,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (is_gigachat4 && hparams.is_recr(il)) {
+            const int64_t key_channels = int64_t(hparams.ssm_d_state) * hparams.ssm_n_group;
+            const int64_t value_channels = hparams.ssm_d_inner;
+            if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_ssm_conv1d)) {
+                return {{key_channels, 2}, {value_channels, 1}};
+            }
+            if (std::regex_match(tensor_name, pattern_r_cache)) {
+                const int64_t history = hparams.ssm_d_conv - 1;
+                return {{key_channels * history, 2}, {value_channels * history, 1}};
+            }
+        }
         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
             // the conv state holds the q, k and v windows one after the other
             const int64_t conv_state_size = (hparams.ssm_d_conv - 1) * hparams.n_head(il) * hparams.n_embd_head_kda;
@@ -789,6 +815,32 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
+        if (is_gigachat4 && hparams.is_recr(il)) {
+            // A key head and its consecutive value heads must stay on the same device.
+            const int64_t key_width = hparams.ssm_d_state;
+            const int64_t value_heads = hparams.ssm_dt_rank / hparams.ssm_n_group;
+            const int64_t value_width = key_width * value_heads;
+            const int64_t groups_per_block = std::lcm(blck_size, value_width) / value_width;
+            const int64_t key_chunk = groups_per_block * key_width;
+            const int64_t value_chunk = groups_per_block * value_width;
+            if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_ssm_conv1d)) {
+                return {key_chunk, value_chunk};
+            }
+            if (std::regex_match(tensor_name, pattern_r_cache)) {
+                const int64_t history = hparams.ssm_d_conv - 1;
+                return {key_chunk * history, value_chunk * history};
+            }
+            if (std::regex_match(tensor_name, pattern_s_cache)) {
+                return {value_chunk * key_width};
+            }
+            if (std::regex_match(tensor_name, pattern_attn_gate_weight) || std::regex_match(tensor_name, pattern_ssm_out_weight)) {
+                return {value_chunk};
+            }
+            if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a) ||
+                    std::regex_match(tensor_name, pattern_ssm_alpha) || std::regex_match(tensor_name, pattern_ssm_beta)) {
+                return {groups_per_block * value_heads};
+            }
+        }
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
         if (is_glm5_next && hparams.is_recr(il)) {
             // KDA, each device holds whole heads
@@ -809,7 +861,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_s_cache)) {
                 return {granularity_qkv * head_dim};
             }
-        } else if (is_glm5_next) {
+        } else if (!hparams.is_recr(il) && (is_glm5_next || is_gigachat4)) {
             // MLA, each device holds whole heads
             // an even number of heads per device, the HIP tile FA kernel for D=512 needs an even GQA ratio
             const int64_t granularity_head = std::lcm(std::lcm(hparams.n_embd_head_v_mla(), blck_size) / hparams.n_embd_head_v_mla(), int64_t(2));
@@ -819,7 +871,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_attn_kv_b_weight)) {
                 return {granularity_head};
             }
-            if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
+            if (std::regex_match(tensor_name, pattern_attn_out_weight) ||
+                    (is_gigachat4 && std::regex_match(tensor_name, pattern_attn_gate_weight))) {
                 return {granularity_head * hparams.n_embd_head_v_mla()};
             }
         } else if (hparams.is_recr(il)) {
