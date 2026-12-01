@@ -1196,6 +1196,10 @@ float * llama_context::get_embeddings_nextn() {
 float * llama_context::get_embeddings_nextn_ith(int32_t i) {
     output_reorder();
 
+    if (cparams.embeddings_nextn_dev && !embd_nextn.data) {
+        return nullptr;
+    }
+
     try {
         if (embd_nextn.data == nullptr) {
             throw std::runtime_error("no nextn embeddings");
@@ -2313,7 +2317,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
+    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+    if (output_reserve(n_outputs_all, write_h_nextn) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
@@ -2355,7 +2360,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             state_src->synchronize();
         }
     }
-    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
@@ -2631,7 +2635,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 // output
 //
 
-uint32_t llama_context::output_reserve(int32_t n_outputs) {
+uint32_t llama_context::output_reserve(int32_t n_outputs, bool nextn_on_device) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
@@ -2644,7 +2648,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     bool has_logits     = !cparams.embeddings || graph_has_logits;
     bool has_embd       = cparams.embeddings;
-    bool has_embd_nextn = cparams.embeddings_nextn;
+    const bool has_embd_nextn = cparams.embeddings_nextn && !nextn_on_device;
 
     // TODO: hacky enc-dec support
     if (model.arch == LLM_ARCH_T5) {
