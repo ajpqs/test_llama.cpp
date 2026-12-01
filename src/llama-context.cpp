@@ -1595,12 +1595,17 @@ bool llama_context::h_nextn_dev_alloc() {
         return fail("failed to allocate the h_nextn device buffer");
     }
 
-    if (!ev_h_nextn_written) {
-        ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
-        ev_h_nextn_read.reset(ggml_backend_event_new(h_nextn_dev_dev));
-    }
-    if (!ev_h_nextn_written || !ev_h_nextn_read) {
-        return fail("the device has no events");
+    if (model.arch == LLM_ARCH_GIGACHAT4 && ggml_backend_dev_type(h_nextn_dev_dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+        // Meta has no events. Decode synchronizes the producer before reading and the consumer after reading.
+        ggml_backend_buffer_clear(buf_h_nextn_dev.get(), 0);
+    } else {
+        if (!ev_h_nextn_written) {
+            ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
+            ev_h_nextn_read.reset(ggml_backend_event_new(h_nextn_dev_dev));
+        }
+        if (!ev_h_nextn_written || !ev_h_nextn_read) {
+            return fail("the device has no events");
+        }
     }
 
     LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
@@ -1646,14 +1651,26 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     // a reader may still read these rows
     if (ev_h_nextn_read_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    } else if (!ev_h_nextn_read) {
+        synchronize();
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
 }
 
+bool llama_context::copy_h_nextn_row(int64_t src_row, int64_t dst_row) {
+    return ggml_backend_meta_tensor_copy_row(h_nextn_backend, h_nextn_dev, src_row, dst_row);
+}
+
 bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
     if (cparams.ctx_state_src != ctx_src) {
-        sched_need_reserve = true;
+        const ggml_tensor * previous = cparams.ctx_state_src ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
+        const ggml_tensor * next = ctx_src ? ctx_src->get_h_nextn_dev() : nullptr;
+        // Target and draft can exchange equally shaped device buffers without resizing the graph buffers.
+        if (!previous || !next || !ggml_are_same_shape(previous, next) ||
+                ggml_backend_buffer_get_type(previous->buffer) != ggml_backend_buffer_get_type(next->buffer)) {
+            sched_need_reserve = true;
+        }
     }
     cparams.ctx_state_src = ctx_src;
     return supports_state_row();
@@ -2331,7 +2348,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
-        state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
+        state_backend = state_src->ev_h_nextn_read ? backend_from_dev(state_src->h_nextn_dev_dev) : nullptr;
         if (state_src->ev_h_nextn_written_recorded) {
             ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
         } else {
@@ -2533,7 +2550,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
     }
-    if (write_h_nextn) {
+    if (write_h_nextn && ev_h_nextn_written) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
     }
@@ -4740,6 +4757,10 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+bool llama_copy_embeddings_nextn_row(llama_context * ctx, int64_t src_row, int64_t dst_row) {
+    return ctx->copy_h_nextn_row(src_row, dst_row);
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

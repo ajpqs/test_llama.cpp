@@ -445,6 +445,10 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // Copy a row within a mirrored matrix on its owning meta backend. No host staging.
+    GGML_API bool ggml_backend_meta_tensor_copy_row(
+        ggml_backend_t backend, struct ggml_tensor * tensor, int64_t src_row, int64_t dst_row);
+
     //
     // Utils
     //
