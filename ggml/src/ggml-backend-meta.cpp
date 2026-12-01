@@ -1318,6 +1318,14 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 // The offset can be internal to the data split, in those cases the view offset should not be scaled.
                 // If however, the offset is larger than the data split then it needs to be scaled proportionally.
                 bool split_internal_offset = t_ij->view_offs <= tensor->view_src->nb[split_dim_view_src];
+                if (split_dim > split_dim_view_src && split_dim_view_src < GGML_MAX_DIMS - 1) {
+                    const size_t stride = tensor->nb[split_dim];
+                    const size_t source_row_bytes = tensor->view_src->nb[split_dim_view_src + 1];
+                    const bool keeps_all_groups = stride > 0 && source_row_bytes % stride == 0 &&
+                        tensor->ne[split_dim] == int64_t(source_row_bytes / stride);
+                    // A view of the rotary slice in each MLA head has the same offset on every device.
+                    split_internal_offset |= keeps_all_groups && tensor->view_offs < stride;
+                }
                 for (int i = 0; i < GGML_MAX_DIMS; i++) {
                     const size_t dim_size = tensor->ne[i] * tensor->nb[i];
                     if (tensor->view_offs <= dim_size && dim_size < tensor->nb[split_dim]) {
